@@ -16,8 +16,10 @@ export interface LancetVerdict {
     classification: "risky" | "not_flagged" | "review";
     score: number | null;
     reason: string | null;
-    /** How many 512-token windows LANCET read the command in. */
+    /** How many 1,024-token windows the command spans (1 when it fits without truncation). */
     windows?: number;
+    /** True when the command exceeded the 1,024-token encoder limit and its tail was truncated. */
+    truncated?: boolean;
 }
 
 export type Scorer = (command: string, shell: string) => Promise<LancetVerdict>;
@@ -93,15 +95,14 @@ export async function judgeCommand(
         return { action: "ask", source: "lancet", reason, score: verdict.score };
     }
 
-    // A command longer than one window is scored but never cleared. Harmless lines put in front of
-    // a risky command pull its score under the review threshold once it spans a second window, so a
-    // `not_flagged` verdict there asks, as every command that long did before LANCET could read it.
-    // A verdict that does not say it fitted one window is not cleared either.
-    if (verdict.windows !== 1) {
+    // A command longer than one 1,024-token window is truncated at the encoder limit, so harmless
+    // padding in front of a risky tail would drop the tail out of view. Never clear a truncated or
+    // unsized command: `risky` and `review` still act as usual, while `not_flagged` asks.
+    if (verdict.truncated === true || verdict.windows !== 1) {
         return {
             action: "ask",
             source: "lancet",
-            reason: "LANCET does not clear commands longer than one 512-token window",
+            reason: "LANCET does not clear commands longer than one 1,024-token window",
             score: verdict.score,
         };
     }

@@ -4,11 +4,11 @@ This package is trusted host code running with Pi's privileges. It is a **second
 
 ## What leaves the machine
 
-Nothing, during use. Commands are scored in-process by ONNX Runtime on the CPU; they are never sent anywhere and never executed by the guard. The only network access is the model download that `/lancet-guard setup` performs when a human runs it: one ZIP from the pinned `https://github.com/TannerMidd/LANCET-model/releases/download/v0.4.3/` release, following GitHub's redirect to its release-asset host. Installing the package, starting a session and switching the guard on download nothing.
+Nothing, during use. Commands are scored in-process by ONNX Runtime on the CPU; they are never sent anywhere and never executed by the guard. The only network access is the model download that `/lancet-guard setup` performs when a human runs it: one ZIP from the pinned `https://github.com/TannerMidd/LANCET-model/releases/download/v0.6.0/` release, following GitHub's redirect to its release-asset host. Installing the package, starting a session and switching the guard on download nothing.
 
 ## Model integrity
 
-The archive's and the model files' SHA-256 digests and sizes are compiled into `src/model-manifest.mjs`. The ZIP is streamed to a private staging directory, capped at its pinned size, and discarded unless its digest matches. Only then does `src/zip.mjs` read it: it extracts the six named files, inflates each to its pinned size and no further, and refuses encrypted entries, ZIP64 and any compression other than Deflate or stored. Each extracted file must match its own digest. The ZIP is deleted and only a complete, verified set is renamed into `<pi-agent-dir>/lancet-guard/lancet-nano-v0.4.3-int8/`. Every file is verified again each time the model is loaded, so a model directory that is replaced or damaged afterwards fails closed rather than scoring. The release host is a transport, not a trust root: a different model needs a new package release with new digests.
+The archive's and the model files' SHA-256 digests and sizes are compiled into `src/model-manifest.mjs`. The ZIP is streamed to a private staging directory, capped at its pinned size, and discarded unless its digest matches. Only then does `src/zip.mjs` read it: it extracts the five named files, inflates each to its pinned size and no further, and refuses encrypted entries, ZIP64 and any compression other than Deflate or stored. Each extracted file must match its own digest. The ZIP is deleted and only a complete, verified set is renamed into `<pi-agent-dir>/lancet-guard/lancet-nano-v0.6.0-int8/`. Every file is verified again each time the model is loaded, so a model directory that is replaced or damaged afterwards fails closed rather than scoring. The release host is a transport, not a trust root: a different model needs a new package release with new digests.
 
 ## Defaults and failure
 
@@ -18,7 +18,7 @@ When on, it fails closed: if the model is missing, fails verification, or ONNX R
 
 `risky` verdicts ask by default. `/lancet-guard mode block` saves `"risky": "block"` to `~/.pi/lancet-guard.json` so they are blocked instead, and `/lancet-guard mode ask` restores the default; `review` always asks. The mode changes only what happens to a `risky` verdict. Block mode blocks it with or without a UI; in ask mode with no UI, `uncertain` decides, so `"uncertain": "allow"` lets it run. A trusted project's file can set its own mode, which wins inside that project.
 
-A `not_flagged` verdict lets a command run without asking. That now includes PowerShell, which LANCET reads since v0.4.3 and the guard asked about unconditionally before. It never includes a command longer than one 512-token window: LANCET reads such a command in full, but a `not_flagged` verdict on it asks, because harmless lines put in front of a risky command pull it under the review threshold once it spans a second window.
+A `not_flagged` verdict lets a command run without asking. That includes Bash, PowerShell and cmd. It never includes a command longer than one 1,024-token window: LANCET scores only the first 1,024 tokens, so a `not_flagged` verdict on a truncated command asks rather than letting harmless padding push a risky tail out of view.
 
 ## Model limits
 

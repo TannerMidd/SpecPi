@@ -1,22 +1,24 @@
-// Byte-level BPE encoder for LANCET's vocab.json and merges.txt.
+// Byte-level BPE encoder for LANCET Nano v0.6.0's `tokenizer.json` (jhu-clsp/ettin-encoder-150m).
 //
-// LANCET's runtime loads those two files with the Hugging Face `tokenizers` library as
-// `ByteLevelBPETokenizer(vocab.json, merges.txt)`, and this file has to produce exactly the same
-// token ids it does. That class's defaults are the whole configuration, and this covers only them:
+// LANCET's Python runtime loads `tokenizer.json` with Hugging Face `tokenizers`
+// (`Tokenizer.from_file("tokenizer.json")`), and this file must produce the exact same token ids.
+// It implements the exact pipeline specified in that file and refuses anything else:
 //
-//   - no normalizer;
-//   - a ByteLevel pre-tokenizer with the GPT-2 split pattern and no prefix space;
-//   - a BPE model with no dropout, no unknown token and no subword affixes;
-//   - no special tokens. A command containing `</s>` is tokenized as ordinary characters and
-//     cannot forge a sequence boundary; the runtime adds the real ones around each window itself.
+//   - unnormalized added tokens (the 7 special tokens, including `[MASK]` with `lstrip: true`)
+//     extracted first on raw text;
+//   - NFC Unicode normalization on the remaining segments;
+//   - normalized added tokens (space runs 2..24, `|||IP_ADDRESS|||`, etc.) matched longest-first;
+//   - ByteLevel pre-tokenizer with the GPT-2 split pattern and no prefix space;
+//   - BPE merges with no dropout, no unknown token and no subword affixes;
+//   - TemplateProcessing `[CLS] ... [SEP]` framing and right-truncation at `maxTokens`.
 //
-// The loader refuses a merges file it cannot read the way the Rust library does, rather than
-// guessing. Parity with the Python library is checked by tests/parity.test.mjs against ids the
-// reference runtime recorded.
+// Parity with the Python library is checked by tests/parity.test.mjs against ids recorded by
+// classify.py.
 
 // Oniguruma's Unicode `\s`, which the Rust library uses, is the White_Space property. JavaScript's
 // `\s` differs in two places: it omits U+0085 and includes U+FEFF. Spell the class out instead.
 const SPACE = "\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const LEADING_SPACE = new RegExp(`^[${SPACE}]+`, "u");
 const SPLIT = new RegExp(
     `'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^${SPACE}\\p{L}\\p{N}]+|[${SPACE}]+(?![^${SPACE}])|[${SPACE}]+`,
     "gu",
@@ -49,52 +51,167 @@ function expect(condition, message) {
     }
 }
 
-export class ByteLevelBpe {
+function escapeRegExp(text) {
+    return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function buildAddedMatcher(entries) {
+    if (entries.length === 0) {
+        return null;
+    }
+
+    // Match longer tokens first (e.g. a 24-space run before a 2-space run).
+    const sorted = [...entries].sort((a, b) => b.content.length - a.content.length);
+    const pattern = sorted.map((entry) => (entry.lstrip ? `[${SPACE}]*` : "") + escapeRegExp(entry.content)).join("|");
+
+    return new RegExp(pattern, "gu");
+}
+
+export class EttinBpe {
     /**
-     * @param {Record<string, number>} vocab parsed vocab.json
-     * @param {string} merges the text of merges.txt
+     * @param {any} spec parsed `tokenizer.json`
      */
-    constructor(vocab, merges) {
+    constructor(spec) {
+        expect(spec !== null && typeof spec === "object", "spec");
+        expect(spec.model?.type === "BPE", "model type");
+        expect(spec.normalizer?.type === "NFC", "normalizer");
+        expect(
+            spec.pre_tokenizer?.type === "ByteLevel" &&
+                spec.pre_tokenizer.use_regex === true &&
+                spec.pre_tokenizer.add_prefix_space === false,
+            "pre_tokenizer",
+        );
+
+        const vocab = spec.model.vocab;
         expect(vocab !== null && typeof vocab === "object" && !Array.isArray(vocab), "vocabulary");
         this.vocab = new Map(Object.entries(vocab));
         expect([...this.vocab.values()].every(Number.isInteger), "vocabulary ids");
-        expect(typeof merges === "string", "merges");
 
-        // As the Rust library reads the file: lines without their line ending, the `#version`
-        // header skipped, then one `left right` pair per line, ranked in file order. A pair or a
-        // result outside the vocabulary and a blank line are refused, as there; so is a duplicate
-        // pair, which the library would silently re-rank.
-        const lines = merges.split("\n");
-        if (lines.at(-1) === "") {
-            lines.pop();
-        }
-
+        const merges = spec.model.merges;
+        expect(Array.isArray(merges), "merges");
         this.ranks = new Map();
-        for (const raw of lines) {
-            const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-            if (line.startsWith("#version")) {
-                continue;
-            }
-
-            const parts = line.split(" ");
+        for (let index = 0; index < merges.length; index++) {
+            const raw = merges[index];
+            const parts = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(" ") : null;
             expect(
-                parts.length === 2 &&
+                Array.isArray(parts) &&
+                    parts.length === 2 &&
+                    typeof parts[0] === "string" &&
+                    typeof parts[1] === "string" &&
                     this.vocab.has(parts[0]) &&
                     this.vocab.has(parts[1]) &&
                     this.vocab.has(parts[0] + parts[1]),
-                `merge ${this.ranks.size + 1}`,
+                `merge ${index + 1}`,
             );
-            expect(!this.ranks.has(line), `duplicate merge ${line}`);
-            this.ranks.set(line, this.ranks.size);
+            const key = `${parts[0]} ${parts[1]}`;
+            expect(!this.ranks.has(key), `duplicate merge ${key}`);
+            this.ranks.set(key, index);
         }
 
+        const added = spec.added_tokens ?? [];
+        expect(Array.isArray(added), "added_tokens");
+        this.rawAdded = new Map();
+        this.normAdded = new Map();
+        const rawEntries = [];
+        const normEntries = [];
+        for (const entry of added) {
+            expect(
+                entry !== null &&
+                    typeof entry === "object" &&
+                    typeof entry.content === "string" &&
+                    entry.content.length > 0 &&
+                    Number.isInteger(entry.id) &&
+                    entry.rstrip !== true &&
+                    entry.single_word !== true,
+                "added token entry",
+            );
+            if (entry.normalized === false) {
+                this.rawAdded.set(entry.content, { id: entry.id, lstrip: entry.lstrip === true });
+                rawEntries.push(entry);
+            } else {
+                expect(entry.lstrip !== true, "normalized lstrip added token");
+                this.normAdded.set(entry.content, entry.id);
+                normEntries.push(entry);
+            }
+        }
+
+        this.rawRegex = buildAddedMatcher(rawEntries);
+        this.normRegex = buildAddedMatcher(normEntries);
         this.cache = new Map();
     }
 
-    /** Token ids for `text`, with no special tokens added and none recognised. */
-    encode(text) {
+    /** Encode `rawText` into payload token ids (no `[CLS]`/`[SEP]`, no truncation). */
+    encodePayload(rawText) {
         const ids = [];
-        for (const match of text.matchAll(SPLIT)) {
+        if (!this.rawRegex) {
+            this.#encodeNormalized(rawText.normalize("NFC"), ids);
+
+            return ids;
+        }
+
+        this.rawRegex.lastIndex = 0;
+        let last = 0;
+        for (const match of rawText.matchAll(this.rawRegex)) {
+            if (match.index > last) {
+                this.#encodeNormalized(rawText.slice(last, match.index).normalize("NFC"), ids);
+            }
+
+            const matched = match[0];
+            const direct = this.rawAdded.get(matched);
+            const resolved = direct ?? this.rawAdded.get(matched.replace(LEADING_SPACE, ""));
+            expect(resolved !== undefined, "matched added token");
+            ids.push(resolved.id);
+            last = match.index + matched.length;
+        }
+
+        if (last < rawText.length) {
+            this.#encodeNormalized(rawText.slice(last).normalize("NFC"), ids);
+        }
+
+        return ids;
+    }
+
+    /** Encode `rawText`, right-truncate to `maxTokens - 2`, and frame with `[CLS] ... [SEP]`. */
+    encode(rawText, clsId = 50281, sepId = 50282, maxTokens = 1024) {
+        const payload = this.encodePayload(rawText);
+        const cap = maxTokens - 2;
+        const truncated = payload.length > cap;
+        const trimmed = truncated ? payload.slice(0, cap) : payload;
+
+        return {
+            ids: [clsId, ...trimmed, sepId],
+            payloadLength: payload.length,
+            truncated,
+        };
+    }
+
+    #encodeNormalized(normText, ids) {
+        if (!this.normRegex) {
+            this.#encodeSegment(normText, ids);
+
+            return;
+        }
+
+        this.normRegex.lastIndex = 0;
+        let last = 0;
+        for (const match of normText.matchAll(this.normRegex)) {
+            if (match.index > last) {
+                this.#encodeSegment(normText.slice(last, match.index), ids);
+            }
+
+            const id = this.normAdded.get(match[0]);
+            expect(Number.isInteger(id), "normalized added token");
+            ids.push(id);
+            last = match.index + match[0].length;
+        }
+
+        if (last < normText.length) {
+            this.#encodeSegment(normText.slice(last), ids);
+        }
+    }
+
+    #encodeSegment(segment, ids) {
+        for (const match of segment.matchAll(SPLIT)) {
             for (const piece of this.bpe(Array.from(encoder.encode(match[0]), (byte) => BYTES[byte]).join(""))) {
                 const id = this.vocab.get(piece);
                 // Every single byte character is in the base vocabulary, so a miss means the file
@@ -103,8 +220,6 @@ export class ByteLevelBpe {
                 ids.push(id);
             }
         }
-
-        return ids;
     }
 
     bpe(word) {
