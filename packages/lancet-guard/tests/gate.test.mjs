@@ -70,7 +70,14 @@ describe("LANCET verdicts", () => {
         assert.equal(long.action, "ask");
         assert.equal(long.source, "lancet");
         assert.equal(long.score, 0.1);
-        assert.match(long.reason, /512-token window/u);
+        assert.match(long.reason, /1,024-token window/u);
+        const truncated = await judgeCommand(
+            "build.sh",
+            "bash",
+            S,
+            scorer({ classification: "not_flagged", score: 0.1, reason: null, windows: 1, truncated: true }).score,
+        );
+        assert.equal(truncated.action, "ask", "a truncated verdict is never cleared");
         const unsized = await judgeCommand(
             "build.sh",
             "bash",

@@ -15,7 +15,7 @@ import path from "node:path";
 import { MODEL_ARCHIVE, MODEL_FILES, MODEL_ID } from "./model-manifest.mjs";
 import { extractEntries } from "./zip.mjs";
 
-// About 109 MB; generous enough for a slow connection, bounded so a stalled one ends.
+// About 153 MB; generous enough for a slow connection, bounded so a stalled one ends.
 const DOWNLOAD_TIMEOUT_MS = 900_000;
 
 export function agentDirectory(env = process.env) {
