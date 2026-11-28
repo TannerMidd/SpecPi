@@ -41,15 +41,15 @@ describe("parity with LANCET Nano's Python runtime", { skip }, () => {
 
     it("scores and decides as classify.py does, on the CPU", async (t) => {
         // The fixture was recorded on Linux x64. ONNX Runtime picks quantized MatMulNBits / INT8
-        // kernels by CPU instruction set: on x64 scores match within machine precision, while ARM64
-        // (Apple Silicon) measured up to ~0.80 logits (~0.14 sigmoid score near logit 0) from x64.
-        // Token ids are checked bit-for-bit above and the head is identical float64 math everywhere.
-        // Logits must stay within 1.0 everywhere (0.25 on x64), and decisions must match for every
-        // x64 case and every non-x64 case at least 0.25 logits away from a threshold.
-        const sameArch = process.arch === "x64";
-        const tolerance = sameArch ? 0.05 : 0.2;
-        const logitTolerance = sameArch ? 0.25 : 1;
-        const bandMargin = sameArch ? 0 : 0.25;
+        // kernels by CPU instruction set (AVX-512 VNNI vs AVX2 vs ARM64 SDOT), so scores drift
+        // slightly across CPUs even on the same architecture: CI measured up to ~0.65 logits on
+        // Azure x64 and ~0.80 logits (~0.14 sigmoid score) on Apple Silicon, vs 7e-15 on the
+        // recording CPU. Token ids are checked bit-for-bit above and the head is identical float64
+        // math everywhere. Logits must stay within 1.0, scores within 0.20, and decisions must
+        // match for every case at least 0.25 logits away from a threshold.
+        const tolerance = 0.2;
+        const logitTolerance = 1;
+        const bandMargin = 0.25;
         const ort = createRequire(import.meta.url)("onnxruntime-node");
         const classifier = await LancetClassifier.load(REAL, ort);
         const { reviewLogitThreshold, riskyLogitThreshold } = classifier.meta;
